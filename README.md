@@ -11,10 +11,18 @@ It is built for internal security teams who want a usable local platform for:
 
 This project does not provide offensive tooling, exploit delivery, credential use, or unauthorized collection workflows.
 
+## Screenshot
+
+![Darkintel dashboard](docs/darkintel-dashboard.png)
+
+## Manual
+
+A full operator manual is included at [docs/manual.md](docs/manual.md).
+
 ## Current capabilities
 
 - FastAPI backend with PostgreSQL in Docker and SQLite-friendly local models
-- React frontend with dashboard, findings, alerts, watchlist, ingestion, and source registry views
+- React frontend with dashboard, findings, alerts, watchlist, monitoring profiles, actors, investigations, suppression rules, ingestion, and source registry views
 - Manual ingestion from pasted text, CSV, JSON, and uploaded files
 - RSS and HTML ingestion endpoints
 - Curated free API integrations:
@@ -23,7 +31,18 @@ This project does not provide offensive tooling, exploit delivery, credential us
   - URLHaus
   - ThreatFox
 - Source run history with status, message, timestamp, and finding counts
+- Source scheduling with default indicators, due-run execution, and source health tracking
 - Watchlist matching that raises confidence and severity on asset hits
+- Monitoring profiles that automatically seed the watchlist
+- Dark-web and OSINT artifact extraction:
+  - onion addresses
+  - Telegram handles
+  - Bitcoin wallets
+  - PGP fingerprints
+  - URLs, emails, domains, and IPv4 addresses
+- Repeated-artifact correlation and actor-style aggregation
+- Investigation workspaces with linked findings
+- Suppression rules for recurring noise
 - Persisted alert records for Slack and email workflows
 
 ## Stack
@@ -49,6 +68,8 @@ darkintel status
 darkintel logs
 darkintel stop
 darkintel restart
+darkintel test
+darkintel remote-info
 ```
 
 When startup succeeds, the launcher prints local URLs and, when detectable, LAN URLs for testing from another device.
@@ -121,25 +142,40 @@ Core endpoints:
 - `POST /api/v1/sources/{source_id}/run`
 - `GET /api/v1/sources/{source_id}/runs`
 - `GET /api/v1/watchlist`
+- `GET /api/v1/monitoring-profiles`
+- `GET /api/v1/actors`
+- `GET /api/v1/investigations`
+- `GET /api/v1/suppression-rules`
 - `POST /api/v1/ingestion/simulate`
 - `POST /api/v1/ingestion/rss`
 - `POST /api/v1/ingestion/html`
 - `POST /api/v1/ingestion/upload`
 - `GET /api/v1/alerts`
+- `GET /api/v1/system/health`
 
-## Near-term roadmap
+## Verification
 
-- finding status transitions and suppression rules
-- scheduled source runs with next-run visibility
-- stronger source validation and per-provider helper text
-- exportable evidence bundles and analyst notes
-- test coverage for source lifecycle and free API runs
+- backend test suite passes with `darkintel test`
+- frontend production build passes in-container
+- Swagger UI is available at `/docs`
+
+## Recommended usage flow
+
+1. Start the stack with `darkintel`.
+2. Add tracked assets in `Watchlist` or `Profiles`.
+3. Register curated free API sources in `Sources`.
+4. Ingest analyst evidence or run source lookups.
+5. Triage results in `Findings`.
+6. Review repeated artifacts in `Actors`.
+7. Organize casework in `Investigations`.
+8. Reduce noise with `Suppression Rules`.
 
 ## Project layout
 
 ```text
 darkintel/
   backend/
+  docs/
   frontend/
   bin/
   docker-compose.yml
