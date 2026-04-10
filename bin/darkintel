@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+COMPOSE_FILE="$PROJECT_DIR/docker-compose.yml"
+API_HOST="${DARKINTEL_API_HOST:-127.0.0.1}"
+FRONTEND_HOST="${DARKINTEL_FRONTEND_HOST:-127.0.0.1}"
+FRONTEND_PORT="${DARKINTEL_FRONTEND_PORT:-5173}"
+API_PORT="${DARKINTEL_API_PORT:-8000}"
+FRONTEND_URL="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+API_DOCS_URL="http://${API_HOST}:${API_PORT}/docs"
+SYSTEM_HEALTH_URL="http://${API_HOST}:${API_PORT}/api/v1/system/health"
+
+log() {
+  printf '[darkintel] %s\n' "$1"
+}
+
+require_command() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf '[darkintel] missing required command: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+wait_for_http() {
+  local url="$1"
+  local label="$2"
+  local attempts=60
+
+  for _ in $(seq 1 "$attempts"); do
+    if curl -fsS "$url" >/dev/null 2>&1; then
+      log "$label is ready at $url"
+      return 0
+    fi
+    sleep 2
+  done
+
+  printf '[darkintel] timed out waiting for %s at %s\n' "$label" "$url" >&2
+  return 1
+}
+
+open_url() {
+  local url="$1"
+
+  if command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 &
+    return 0
+  fi
+
+  if command -v open >/dev/null 2>&1; then
+    open "$url" >/dev/null 2>&1 &
+    return 0
+  fi
+
+  return 1
+}
+
+detect_lan_ip() {
+  hostname -I 2>/dev/null | awk '{print $1}'
+}
+
+show_remote_info() {
+  local lan_ip
+  lan_ip=$(detect_lan_ip)
+
+  if [[ -z "$lan_ip" ]]; then
+    log "could not detect LAN IP automatically"
+    return 1
+  fi
+
+  log "remote frontend url: http://$lan_ip:5173"
+  log "remote api docs url: http://$lan_ip:8000/docs"
+  log "remote system health: http://$lan_ip:8000/api/v1/system/health"
+}
+
+start_stack() {
+  require_command docker
+  require_command curl
+
+  log "starting docker services"
+  docker compose -f "$COMPOSE_FILE" up --build -d
+
+  wait_for_http "$API_DOCS_URL" "api docs"
+  wait_for_http "$FRONTEND_URL" "frontend"
+
+  log "frontend url: $FRONTEND_URL"
+  log "api docs url: $API_DOCS_URL"
+  show_remote_info || true
+
+  if open_url "$FRONTEND_URL"; then
+    log "opened frontend in browser"
+  else
+    log "frontend available at $FRONTEND_URL"
+  fi
+
+  if open_url "$API_DOCS_URL"; then
+    log "opened api docs in browser"
+  else
+    log "api docs available at $API_DOCS_URL"
+  fi
+}
+
+stop_stack() {
+  require_command docker
+  log "stopping docker services"
+  docker compose -f "$COMPOSE_FILE" down
+}
+
+show_logs() {
+  require_command docker
+  docker compose -f "$COMPOSE_FILE" logs -f
+}
+
+show_status() {
+  require_command docker
+  docker compose -f "$COMPOSE_FILE" ps
+}
+
+show_help() {
+  cat <<'EOF'
+Usage: darkintel [command] [options]
+
+Core Commands:
+  start    Build and start the Docker stack
+  stop     Stop the Docker stack
+  restart  Restart the Docker stack
+  status   Show container status
+  logs     Follow Docker logs
+  shell    Drop into the API container shell
+  remote-info
+           Show LAN URLs for testing from another device
+
+Data & Investigation:
+  findings [limit]       List recent security findings
+  findings show [id]     Show detailed information for a specific finding
+  watchlist list         List all monitored assets
+  watchlist add [type] [value] [label]
+                         Add a new asset to the watchlist
+  test                   Run backend API tests inside the Docker stack
+
+Database:
+  db reset               Wipe and re-initialize the database (USE WITH CAUTION)
+  db seed                Run default seeders for sources and watchlist
+
+Global:
+  help                   Show this message
+EOF
+}
+
+run_shell() {
+  require_command docker
+  log "entering api shell"
+  docker compose -f "$COMPOSE_FILE" exec api /bin/bash
+}
+
+run_db() {
+  local subcmd="${1:-}"
+  require_command docker
+
+  case "$subcmd" in
+    reset)
+      log "WARNING: This will delete all data in the database."
+      read -p "Are you sure? (y/N) " -n 1 -r
+      echo
+      if [[ $REPLY =~ ^[Yy]$ ]]; then
+        docker compose -f "$COMPOSE_FILE" down -v
+        docker compose -f "$COMPOSE_FILE" up --build -d
+        log "database volume reset and stack restarted"
+      fi
+      ;;
+    seed)
+      log "running database seeders"
+      docker compose -f "$COMPOSE_FILE" exec api python -c "from app.db.session import SessionLocal; from app.services.sources import SourcesService; from app.services.watchlist import WatchlistService; db=SessionLocal(); SourcesService(db).seed_defaults(); WatchlistService(db).seed_defaults(); db.commit(); print('Seeding complete.')"
+      ;;
+    *)
+      log "Usage: darkintel db [reset|seed]"
+      ;;
+  esac
+}
+
+run_findings() {
+  local subcmd="${1:-list}"
+  local arg="${2:-}"
+
+  case "$subcmd" in
+    list)
+      local limit="${arg:-10}"
+      curl -s "http://${API_HOST}:${API_PORT}/api/v1/findings?limit=$limit" | \
+        python3 -c "import sys, json; data=json.load(sys.stdin); print('{:<15} {:<10} {:<30} {:<20}'.format('ID', 'SEVERITY', 'TITLE', 'ASSET')); print('-'*75); [print('{:<15} {:<10} {:<30} {:<20}'.format(f['id'], f['severity'].upper(), f['title'][:28], f['affected_asset'][:18])) for f in data]"
+      ;;
+    show)
+      if [[ -z "$arg" ]]; then log "Error: finding ID required"; return; fi
+      curl -s "http://${API_HOST}:${API_PORT}/api/v1/findings/$arg" | \
+        python3 -c "import sys, json; d=json.load(sys.stdin); [print(f'{k.upper()}: {v}') for k,v in d.items() if k not in ['summary', 'recommended_action', 'observables', 'tags']]; print('\nSUMMARY:\n' + d['summary']); print('\nRECOMMENDED ACTION:\n' + d['recommended_action'])"
+      ;;
+    *)
+      if [[ "$subcmd" =~ ^[0-9]+$ ]]; then
+        run_findings list "$subcmd"
+      else
+        log "Usage: darkintel findings [list <limit> | show <id>]"
+      fi
+      ;;
+  esac
+}
+
+run_watchlist() {
+  local subcmd="${1:-list}"
+
+  case "$subcmd" in
+    list)
+      curl -s "http://${API_HOST}:${API_PORT}/api/v1/watchlist" | \
+        python3 -c "import sys, json; data=json.load(sys.stdin); print('{:<10} {:<20} {:<20}'.format('TYPE', 'VALUE', 'LABEL')); print('-'*50); [print('{:<10} {:<20} {:<20}'.format(i['asset_type'], i['asset_value'], i['label'])) for i in data]"
+      ;;
+    add)
+      local type="${2:-}"
+      local value="${3:-}"
+      local label="${4:-Manual Add}"
+      if [[ -z "$type" || -z "$value" ]]; then
+        log "Usage: darkintel watchlist add [type] [value] [label]"
+        return
+      fi
+      curl -s -X POST "http://${API_HOST}:${API_PORT}/api/v1/watchlist" \
+        -H "Content-Type: application/json" \
+        -d "{\"asset_type\": \"$type\", \"asset_value\": \"$value\", \"label\": \"$label\", \"notes\": \"Added via CLI\", \"enabled\": true}"
+      log "added $value to watchlist"
+      ;;
+    *)
+      log "Usage: darkintel watchlist [list|add]"
+      ;;
+  esac
+}
+
+run_tests() {
+  require_command docker
+  log "running backend tests"
+  docker compose -f "$COMPOSE_FILE" exec api python -m pytest -q
+}
+
+main() {
+  local command="${1:-start}"
+
+  case "$command" in
+    start)
+      start_stack
+      ;;
+    stop)
+      stop_stack
+      ;;
+    restart)
+      stop_stack || true
+      start_stack
+      ;;
+    logs)
+      show_logs
+      ;;
+    status)
+      show_status
+      ;;
+    shell)
+      run_shell
+      ;;
+    db)
+      shift
+      run_db "$@"
+      ;;
+    findings|find)
+      shift
+      run_findings "$@"
+      ;;
+    watchlist|watch)
+      shift
+      run_watchlist "$@"
+      ;;
+    test)
+      run_tests
+      ;;
+    remote-info)
+      show_remote_info
+      ;;
+    help|-h|--help)
+      show_help
+      ;;
+    *)
+      printf '[darkintel] unknown command: %s\n' "$command" >&2
+      show_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
